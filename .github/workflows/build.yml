@@ -1,0 +1,28 @@
+name: Build
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - run: dotnet restore TudoMeta.csproj --configfile nuget.config
+      - name: Diagnostico
+        run: |
+          ls -R ~/.nuget/packages/amongus.gamelibs.steam | head -60 || true
+      - run: dotnet build TudoMeta.csproj -c Release --no-restore
+      - run: ls -la bin/Release/net6.0/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TudoMeta
+          path: bin/Release/net6.0/TudoMeta.dll
+          if-no-files-found: error
