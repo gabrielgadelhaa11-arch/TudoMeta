@@ -11,7 +11,7 @@ using UnityEngine;
 
 namespace MetaVibora;
 
-[BepInPlugin("meta.vibora", "TudoMeta", "0.5.0")]
+[BepInPlugin("meta.vibora", "TudoMeta", "0.6.0")]
 public class Plugin : BasePlugin
 {
     internal const RoleTypes Viper = (RoleTypes)18;
@@ -257,17 +257,29 @@ static class TudoMeta
     internal static string Limit(string arg, bool block)
     {
         if (!IsHost) return "Só o host pode usar.";
-        if (arg == "metavibora" || !SetRole.names.TryGetValue(arg, out var role))
-            return "Funções: tripulante, impostor, cientista, engenheiro, barulhento, fantasma, rastreador, detetive, vibora";
+        if (arg == "metavibora" || !Find(arg, out var role))
+            return "Funções: tripulante, impostor, cientista, engenheiro, barulhento, fantasma, rastreador, detetive, vibora, anjo, influencer";
         if (role == RoleTypes.Shapeshifter) return "O Metamorfo já é meta de fábrica.";
         if (block) { limited.Add(role); Meta.Revert(true); }
         else limited.Remove(role);
         return arg + (block ? " sem Meta" : " liberado");
     }
 
+    static bool Find(string arg, out RoleTypes role)
+    {
+        if (arg == "anjo") { role = RoleTypes.GuardianAngel; return true; }
+        if (arg == "influencer" && Enum.TryParse("Influencer", true, out role)) return true;
+        return SetRole.names.TryGetValue(arg, out role);
+    }
+
+    // morto vira "fantasma" do cargo: conta como o cargo de origem
+    static RoleTypes Base(RoleTypes r) => r == RoleTypes.CrewmateGhost ? RoleTypes.Crewmate
+        : r == RoleTypes.ImpostorGhost ? RoleTypes.Impostor : r;
+
     // essa funcao ganha o botao METAMORFAR?
     internal static bool Has(RoleTypes role)
     {
+        role = Base(role);
         if (role == RoleTypes.Shapeshifter || limited.Contains(role)) return false;
         bool freeplay = AmongUsClient.Instance != null
             && AmongUsClient.Instance.NetworkMode == NetworkModes.FreePlay;
@@ -319,7 +331,7 @@ static class Meta
     {
         var client = AmongUsClient.Instance;
         var me = PlayerControl.LocalPlayer;
-        if (client == null || me == null || me.Data == null || me.Data.IsDead
+        if (client == null || me == null || me.Data == null
             || MeetingHud.Instance != null || ExileController.Instance != null
             || Minigame.Instance != null) return false;
 
@@ -465,7 +477,7 @@ static class Meta
         }
 
         KeepScale(me);
-        if (Shifted && (Time.time >= Until || me.Data.IsDead)) Revert(true);
+        if (Shifted && (Time.time >= Until)) Revert(true);
         UpdateButton(me);
     }
 
