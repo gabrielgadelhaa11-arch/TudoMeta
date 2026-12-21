@@ -7,6 +7,7 @@ using BepInEx;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
 using InnerNet;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
 
 namespace MetaVibora;
@@ -40,6 +41,9 @@ public class Plugin : BasePlugin
         PatchPC("Shapeshift", typeof(ShiftPatch), nameof(ShiftPatch.Postfix), true);
         PatchPC("CmdCheckShapeshift", typeof(CheckShiftPatch), nameof(CheckShiftPatch.Prefix), false);
         PatchPC("CheckShapeshift", typeof(CheckShiftPatch), nameof(CheckShiftPatch.Prefix), false);
+
+        // regiao CriCri BR: tenta ja, e de novo quando o jogo carregar a lista de servidores
+        CriCriRegion.Add();
 
         AddComponent<MetaButton>();
         Log.LogInfo("TudoMeta carregado!");
@@ -585,5 +589,33 @@ public class MetaButton : MonoBehaviour
     {
         try { Meta.DrawMenu(); }
         catch (Exception e) { Meta.LogOnce(e); }
+    }
+}
+
+// adiciona a regiao "CriCri BR" na lista de servidores do jogo
+[HarmonyPatch(typeof(ServerManager), nameof(ServerManager.LoadServers))]
+static class CriCriRegionPatch
+{
+    static void Postfix() => CriCriRegion.Add();
+}
+
+static class CriCriRegion
+{
+    const string Nome = "CriCri BR";
+    const string Endereco = "https://cricribr.com.br";
+    const ushort Porta = 443;
+
+    internal static void Add()
+    {
+        try
+        {
+            if (ServerManager.Instance == null) return;
+            var info = new ServerInfo(Nome + "-Master-1", Endereco, Porta, false);
+            var servers = new Il2CppReferenceArray<ServerInfo>(new[] { info });
+            var region = new StaticHttpRegionInfo(Nome, StringNames.NoTranslation, Endereco, servers).Cast<IRegionInfo>();
+            ServerManager.Instance.AddOrUpdateRegion(region);
+            Plugin.Instance.Log.LogInfo("Regiao adicionada: " + Nome);
+        }
+        catch (Exception e) { Plugin.Instance.Log.LogError("Falha ao adicionar regiao: " + e); }
     }
 }
