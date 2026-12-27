@@ -5,14 +5,14 @@ using System.Reflection;
 using AmongUs.GameOptions;
 using BepInEx;
 using BepInEx.Unity.IL2CPP;
+using Hazel;
 using HarmonyLib;
 using InnerNet;
-using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
 
 namespace MetaVibora;
 
-[BepInPlugin("meta.vibora", "TudoMeta", "0.6.0")]
+[BepInPlugin("meta.vibora", "TudoMeta", "0.7.0")]
 public class Plugin : BasePlugin
 {
     internal const RoleTypes Viper = (RoleTypes)18;
@@ -41,9 +41,6 @@ public class Plugin : BasePlugin
         PatchPC("Shapeshift", typeof(ShiftPatch), nameof(ShiftPatch.Postfix), true);
         PatchPC("CmdCheckShapeshift", typeof(CheckShiftPatch), nameof(CheckShiftPatch.Prefix), false);
         PatchPC("CheckShapeshift", typeof(CheckShiftPatch), nameof(CheckShiftPatch.Prefix), false);
-
-        // regiao CriCri BR: tenta ja, e de novo quando o jogo carregar a lista de servidores
-        CriCriRegion.Add();
 
         AddComponent<MetaButton>();
         Log.LogInfo("TudoMeta carregado!");
@@ -207,7 +204,10 @@ static class CheckShiftPatch
     {
         try
         {
-            if (__instance == null || __0 == null || !Meta.Mine(__instance)) return true;
+            if (__instance == null || __0 == null || !Meta.Allowed(__instance)) return true;
+            // pedido de outro jogador no meio da reuniao: ignora
+            if (__instance != PlayerControl.LocalPlayer
+                && (MeetingHud.Instance != null || ExileController.Instance != null)) return false;
             __instance.RpcShapeshift(__0, true);
             return false;
         }
@@ -220,7 +220,7 @@ static class ShiftPatch
 {
     public static void Postfix(PlayerControl __instance, PlayerControl __0)
     {
-        try { Meta.OnShifted(__instance, __0); }
+        try { Meta.Track(__instance, __0); Meta.OnShifted(__instance, __0); }
         catch (Exception e) { Meta.LogOnce(e); }
     }
 }
@@ -228,7 +228,7 @@ static class ShiftPatch
 [HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.StartMeeting))]
 static class MeetingPatch
 {
-    static void Prefix() => Meta.Revert(false);
+    static void Prefix() => Meta.OnMeeting();
 }
 
 [HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnGameEnd))]
@@ -249,12 +249,50 @@ static class TudoMeta
 
     static bool IsHost => AmongUsClient.Instance != null && AmongUsClient.Instance.AmHost;
 
+    // jogador com o mod: true depois que o host mandou o estado
+    internal static bool Synced;
+
+    internal static void Write(MessageWriter w)
+    {
+        w.Write(on);
+        w.Write((byte)limited.Count);
+        foreach (var role in limited) w.Write((byte)role);
+    }
+
+    internal static void Apply(MessageReader rd)
+    {
+        var me = PlayerControl.LocalPlayer;
+        bool had = me != null && me.Data != null && Has(me.Data.RoleType);
+
+        bool newOn = rd.ReadBoolean();
+        int n = rd.ReadByte();
+        var list = new List<RoleTypes>();
+        for (int i = 0; i < n; i++) list.Add((RoleTypes)rd.ReadByte());
+
+        on = newOn;
+        limited.Clear();
+        foreach (var x in list) limited.Add(x);
+        Synced = true;
+
+        bool has = me != null && me.Data != null && Has(me.Data.RoleType);
+        if (had && !has) Meta.Reset();
+    }
+
+    // entrou numa sala nova: esquece o estado da anterior
+    internal static void ResetRemote()
+    {
+        on = false;
+        limited.Clear();
+        Synced = false;
+    }
+
     internal static string Toggle(string arg)
     {
         if (!IsHost) return "Só o host pode usar.";
         if (arg != "on" && arg != "off") return "Use: /TudoMeta On ou /TudoMeta Off";
         on = arg == "on";
-        if (!on) { Plugin.Armed = false; Meta.Revert(true); }
+        if (!on) { Plugin.Armed = false; Meta.Revert(true); Meta.RevertRemote(true); }
+        Net.Broadcast();
         return on ? "TudoMeta LIGADO" : "TudoMeta DESLIGADO";
     }
 
@@ -264,8 +302,9 @@ static class TudoMeta
         if (arg == "metavibora" || !Find(arg, out var role))
             return "Funções: tripulante, impostor, cientista, engenheiro, barulhento, fantasma, rastreador, detetive, vibora, anjo, influencer";
         if (role == RoleTypes.Shapeshifter) return "O Metamorfo já é meta de fábrica.";
-        if (block) { limited.Add(role); Meta.Revert(true); }
+        if (block) { Meta.Revert(true); Meta.RevertRemote(true); limited.Add(role); }
         else limited.Remove(role);
+        Net.Broadcast();
         return arg + (block ? " sem Meta" : " liberado");
     }
 
@@ -310,6 +349,7 @@ static class Meta
 
     internal static void Reset()
     {
+        shifted.Clear();
         Shifted = Menu = false;
         Until = ReadyAt = animUntil = 0;
         baseScales.Clear();
@@ -323,12 +363,77 @@ static class Meta
         Plugin.Instance.Log.LogError(e);
     }
 
-    internal static bool Mine(PlayerControl p)
+    // host: esse jogador pode usar o meta? (o proprio host ou quem tem o mod)
+    internal static bool Allowed(PlayerControl p)
     {
         var client = AmongUsClient.Instance;
-        if (client == null || p == null || p != PlayerControl.LocalPlayer
-            || p.Data == null || !TudoMeta.Has(p.Data.RoleType)) return false;
-        return Freeplay || client.AmHost;
+        if (client == null || p == null || p.Data == null || !TudoMeta.Has(p.Data.RoleType)) return false;
+        if (Freeplay) return p == PlayerControl.LocalPlayer;
+        if (!client.AmHost) return false;
+        return p == PlayerControl.LocalPlayer || Net.IsModded(p.OwnerId);
+    }
+
+    // quem esta transformado (o host acompanha todos)
+    static readonly HashSet<byte> shifted = new();
+
+    internal static void Track(PlayerControl who, PlayerControl target)
+    {
+        if (who == null) return;
+        if (target != null && target != who) shifted.Add(who.PlayerId);
+        else shifted.Remove(who.PlayerId);
+    }
+
+    static PlayerControl FindPlayer(byte id)
+    {
+        foreach (var p in PlayerControl.AllPlayerControls)
+            if (p != null && p.PlayerId == id) return p;
+        return null;
+    }
+
+    // host: volta ao normal quem tem o mod
+    internal static void RevertRemote(bool animate)
+    {
+        var client = AmongUsClient.Instance;
+        if (client == null || !client.AmHost || shifted.Count == 0) return;
+        foreach (var id in new List<byte>(shifted))
+        {
+            var p = FindPlayer(id);
+            if (p == null || p == PlayerControl.LocalPlayer || p.Data == null
+                || p.Data.RoleType == RoleTypes.Shapeshifter || !Net.IsModded(p.OwnerId)) continue;
+            try { p.RpcShapeshift(p, animate); }
+            catch (Exception e) { LogOnce(e); }
+        }
+    }
+
+    internal static void OnMeeting()
+    {
+        var client = AmongUsClient.Instance;
+        if (client != null && (client.AmHost || Freeplay))
+        {
+            Revert(false);
+            RevertRemote(false);
+            return;
+        }
+        // jogador com o mod: o host ja devolve a forma, aqui so zera o botao
+        Menu = false;
+        if (Shifted) { Shifted = false; ReadyAt = Time.time + Plugin.Recarga; }
+    }
+
+    static MethodInfo cmdCheck;
+
+    // pede a metamorfose: o host faz direto, os outros pedem pro host
+    static void Request(PlayerControl target, bool animate)
+    {
+        var me = PlayerControl.LocalPlayer;
+        var client = AmongUsClient.Instance;
+        if (me == null || client == null) return;
+        if (client.AmHost || Freeplay) { me.RpcShapeshift(target, animate); return; }
+
+        cmdCheck ??= AccessTools.Method(typeof(PlayerControl), "CmdCheckShapeshift");
+        if (cmdCheck == null) return;
+        var ps = cmdCheck.GetParameters();
+        if (ps.Length == 1) cmdCheck.Invoke(me, new object[] { target });
+        else if (ps.Length == 2) cmdCheck.Invoke(me, new object[] { target, animate });
     }
 
     internal static bool CanUse()
@@ -342,8 +447,7 @@ static class Meta
         if (!TudoMeta.Has(me.Data.RoleType)) return false;
         if (Freeplay) return true;
 
-        return client.AmHost
-            && client.GameState == InnerNetClient.GameStates.Started;
+        return client.GameState == InnerNetClient.GameStates.Started;
     }
 
     internal static void OnShifted(PlayerControl who, PlayerControl target)
@@ -371,7 +475,7 @@ static class Meta
         Shifted = false;
         ReadyAt = Time.time + Plugin.Recarga;
         animUntil = Time.time + 1.6f;
-        try { PlayerControl.LocalPlayer.RpcShapeshift(PlayerControl.LocalPlayer, animate); }
+        try { Request(PlayerControl.LocalPlayer, animate); }
         catch (Exception e) { Plugin.Instance.Log.LogError(e); }
     }
 
@@ -472,6 +576,7 @@ static class Meta
 
     internal static void Tick()
     {
+        Net.Tick();
         var me = PlayerControl.LocalPlayer;
         if (me == null || me.Data == null)
         {
@@ -567,7 +672,7 @@ static class Meta
             if (GUI.Button(new Rect(x, y, 180, 36), p.Data.PlayerName))
             {
                 Menu = false;
-                PlayerControl.LocalPlayer.RpcShapeshift(p, true);
+                Request(p, true);
                 return;
             }
             y += 40;
@@ -592,30 +697,92 @@ public class MetaButton : MonoBehaviour
     }
 }
 
-// adiciona a regiao "CriCri BR" na lista de servidores do jogo
-[HarmonyPatch(typeof(ServerManager), nameof(ServerManager.LoadServers))]
-static class CriCriRegionPatch
+// conversa entre quem tem o mod: so vai pro host / pra quem tem o mod,
+// entao quem joga sem mod nunca recebe nada diferente
+static class Net
 {
-    static void Postfix() => CriCriRegion.Add();
+    internal const byte Hello = 213, State = 214;
+
+    static readonly HashSet<int> modded = new();
+    static uint helloNet;
+    static int tries;
+    static float nextHello;
+
+    internal static bool IsModded(int clientId) => modded.Contains(clientId);
+
+    static void Send(int clientId, byte call, bool withState)
+    {
+        var c = AmongUsClient.Instance;
+        var me = PlayerControl.LocalPlayer;
+        if (c == null || me == null) return;
+        var w = c.StartRpcImmediately(me.NetId, call, SendOption.Reliable, clientId);
+        if (withState) TudoMeta.Write(w);
+        c.FinishRpcImmediately(w);
+    }
+
+    // host: manda o estado atual (ligado/desligado + funcoes limitadas) pra todo mundo com o mod
+    internal static void Broadcast()
+    {
+        var c = AmongUsClient.Instance;
+        if (c == null || !c.AmHost) return;
+        foreach (var id in new List<int>(modded))
+        {
+            try { Send(id, State, true); }
+            catch (Exception e) { Meta.LogOnce(e); }
+        }
+    }
+
+    // jogador com o mod: avisa o host que tem o mod (ate 3 tentativas)
+    internal static void Tick()
+    {
+        var c = AmongUsClient.Instance;
+        var me = PlayerControl.LocalPlayer;
+        if (c == null || me == null || c.AmHost
+            || c.NetworkMode == NetworkModes.FreePlay) return;
+
+        if (me.NetId != helloNet)
+        {
+            helloNet = me.NetId;
+            tries = 0;
+            nextHello = 0;
+            TudoMeta.ResetRemote();
+        }
+        if (TudoMeta.Synced || tries >= 3 || Time.time < nextHello) return;
+
+        tries++;
+        nextHello = Time.time + 4f;
+        try { Send(c.HostId, Hello, false); }
+        catch (Exception e) { Meta.LogOnce(e); }
+    }
+
+    internal static void Handle(PlayerControl from, byte call, MessageReader rd)
+    {
+        var c = AmongUsClient.Instance;
+        if (c == null || from == null) return;
+
+        if (call == Hello)
+        {
+            if (!c.AmHost || from.AmOwner) return;
+            modded.Add(from.OwnerId);
+            Send(from.OwnerId, State, true);
+        }
+        else
+        {
+            // so vale se veio do host
+            if (c.AmHost || from.OwnerId != c.HostId) return;
+            TudoMeta.Apply(rd);
+        }
+    }
 }
 
-static class CriCriRegion
+[HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.HandleRpc))]
+static class RpcPatch
 {
-    const string Nome = "CriCri BR";
-    const string Endereco = "https://cricribr.com.br";
-    const ushort Porta = 443;
-
-    internal static void Add()
+    static bool Prefix(PlayerControl __instance, byte __0, MessageReader __1)
     {
-        try
-        {
-            if (ServerManager.Instance == null) return;
-            var info = new ServerInfo(Nome + "-Master-1", Endereco, Porta, false);
-            var servers = new Il2CppReferenceArray<ServerInfo>(new[] { info });
-            var region = new StaticHttpRegionInfo(Nome, StringNames.NoTranslation, Endereco, servers).Cast<IRegionInfo>();
-            ServerManager.Instance.AddOrUpdateRegion(region);
-            Plugin.Instance.Log.LogInfo("Regiao adicionada: " + Nome);
-        }
-        catch (Exception e) { Plugin.Instance.Log.LogError("Falha ao adicionar regiao: " + e); }
+        if (__0 != Net.Hello && __0 != Net.State) return true;
+        try { Net.Handle(__instance, __0, __1); }
+        catch (Exception e) { Meta.LogOnce(e); }
+        return false;
     }
 }
