@@ -12,7 +12,7 @@ using UnityEngine;
 
 namespace MetaVibora;
 
-[BepInPlugin("meta.vibora", "TudoMeta", "0.7.0")]
+[BepInPlugin("meta.vibora", "TudoMeta", "0.7.1")]
 public class Plugin : BasePlugin
 {
     internal const RoleTypes Viper = (RoleTypes)18;
@@ -20,6 +20,7 @@ public class Plugin : BasePlugin
     internal static Plugin Instance;
     internal static Harmony Harmony;
     internal static bool Armed;
+    internal static bool Rede = true;
     internal static float Duracao = 30f, Recarga = 20f;
 
 
@@ -28,6 +29,7 @@ public class Plugin : BasePlugin
         Instance = this;
         Duracao = Config.Bind("Meta", "Duracao", 30f, "Segundos transformado").Value;
         Recarga = Config.Bind("Meta", "Recarga", 20f, "Segundos de espera").Value;
+        Rede = Config.Bind("Rede", "Ativar", true, "false = nao envia nenhuma mensagem propria do mod (so o host usa o meta)").Value;
 
         Harmony = new Harmony("meta.vibora");
         // um por um: se um patch falhar, os outros continuam
@@ -724,7 +726,7 @@ static class Net
     internal static void Broadcast()
     {
         var c = AmongUsClient.Instance;
-        if (c == null || !c.AmHost) return;
+        if (!Plugin.Rede || c == null || !c.AmHost) return;
         foreach (var id in new List<int>(modded))
         {
             try { Send(id, State, true); }
@@ -737,14 +739,14 @@ static class Net
     {
         var c = AmongUsClient.Instance;
         var me = PlayerControl.LocalPlayer;
-        if (c == null || me == null || c.AmHost
+        if (!Plugin.Rede || c == null || me == null || c.AmHost
             || c.NetworkMode == NetworkModes.FreePlay) return;
 
         if (me.NetId != helloNet)
         {
             helloNet = me.NetId;
             tries = 0;
-            nextHello = 0;
+            nextHello = Time.time + 3f; // espera a entrada na sala terminar
             TudoMeta.ResetRemote();
         }
         if (TudoMeta.Synced || tries >= 3 || Time.time < nextHello) return;
